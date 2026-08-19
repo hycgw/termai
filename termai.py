@@ -30,7 +30,7 @@ except ImportError:
     sys.exit(1)
 
 # ==================== 版本 ====================
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 # ==================== 配置路径 ====================
 CONFIG_DIR = Path.home() / ".termai"
@@ -214,19 +214,42 @@ SYSTEM_PROMPT = """你是 TermAI，一个可以操控用户电脑的 AI 助手�
 
 1. **run_command** - 执行系统命令
    参数: {"command": "要执行的命令", "timeout": 30}
-   示例: {"command": "dir", "timeout": 10}
 
 2. **read_file** - 读取文件内容
    参数: {"path": "文件路径"}
 
-3. **write_file** - 写入文件（会覆盖）
+3. **write_file** - 写入文本文件（代码/配置/HTML/CSV等）
    参数: {"path": "文件路径", "content": "文件内容"}
 
 4. **list_dir** - 列出目录内容
    参数: {"path": "目录路径"}
 
 5. **search_files** - 按文件名搜索
-   参数: {"pattern": "搜索关键词", "path": "搜索目录"}
+   参数: {"pattern": "关键词", "path": "搜索目录"}
+
+6. **generate_ppt** - 生成 PPT 演示文稿 (.pptx)
+   参数: {"path": "文件路径", "title": "标题", "slides": [{"title": "页标题", "content": "内容"}]}
+
+7. **generate_excel** - 生成 Excel 表格 (.xlsx)
+   参数: {"path": "文件路径", "sheet_name": "工作表名", "data": [["列1","列2"], ["值1","值2"]]}
+
+8. **generate_word** - 生成 Word 文档 (.docx)
+   参数: {"path": "文件路径", "title": "标题", "paragraphs": ["段落1", "段落2"]}
+
+9. **generate_gif** - 生成 GIF 动画
+   参数: {"path": "文件路径", "frames": ["文字1","文字2"], "duration": 500, "colors": ["#颜色1","#颜色2"]}
+
+10. **organize_files** - 整理目录中的文件（按类型/后缀/日期归类到子文件夹）
+    参数: {"path": "目录路径", "mode": "type"}  mode可选: type/extension/date
+
+11. **batch_create** - 批量创建多个文件
+    参数: {"files": [{"path": "a.txt", "content": "内容1"}, {"path": "b.txt", "content": "内容2"}]}
+
+## 生成文件的规则
+- 生成文件后，结果中会包含文件的完整路径，务必告诉用户文件保存在哪里
+- PPT/Excel/Word/GIF 用对应的 generate_* 工具，文本类文件用 write_file
+- 可以一次生成多个不同类型的文件
+- 不要在回复中贴出完整的文件内容，只说明生成了什么
 
 ## 使用规则
 
@@ -264,7 +287,8 @@ def tool_run_command(params, safe_mode):
         return "❌ 缺少 command 参数"
     if is_dangerous(command):
         return f"❌ 危险命令被拦截: {command}"
-    cprint(f"\n  ⚙️  执行命令: {command}", Color.YELLOW)
+    display_cmd = command if len(command) <= 80 else command[:77] + "..."
+    cprint(f"\n  ⚙️  执行命令: {display_cmd}", Color.YELLOW)
     if not confirm_action("  确认执行此命令？"):
         return "❌ 用户取消执行"
     try:
@@ -315,7 +339,7 @@ def tool_write_file(params, safe_mode):
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(content, encoding="utf-8")
-        return f"✅ 已写入: {path} ({len(content)} 字符)"
+        return f"✅ 已写入: {p.resolve()} ({len(content)} 字符)"
     except Exception as e:
         return f"❌ 写入失败: {e}"
 
@@ -359,12 +383,232 @@ def tool_search_files(params, safe_mode):
     except Exception as e:
         return f"❌ 搜索失败: {e}"
 
+# ==================== 文件生成工具 ====================
+
+def tool_generate_ppt(params, safe_mode):
+    """生成 PPT 文件"""
+    if safe_mode:
+        return "❌ 只读模式下禁止生成文件"
+    path = params.get("path", "output.pptx")
+    title = params.get("title", "演示文稿")
+    slides = params.get("slides", [])
+    if not path.endswith(".pptx"):
+        path += ".pptx"
+    cprint(f"\n  📊 生成 PPT: {path} ({len(slides)} 页)", Color.YELLOW)
+    if not confirm_action("  确认生成？"):
+        return "❌ 用户取消"
+    try:
+        from pptx import Presentation
+        from pptx.util import Inches, Pt
+        prs = Presentation()
+        # 封面
+        slide_layout = prs.slide_layouts[0]
+        slide = prs.slides.add_slide(slide_layout)
+        slide.shapes.title.text = title
+        if len(slide.placeholders) > 1:
+            slide.placeholders[1].text = "由 TermAI 生成"
+        # 内容页
+        for s in slides:
+            slide_layout = prs.slide_layouts[1]
+            slide = prs.slides.add_slide(slide_layout)
+            slide.shapes.title.text = s.get("title", "")
+            if len(slide.placeholders) > 1:
+                tf = slide.placeholders[1].text_frame
+                tf.text = s.get("content", "")
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        prs.save(str(p))
+        return f"✅ PPT 已生成: {p.resolve()} ({len(slides)+1} 页)"
+    except ImportError:
+        return "❌ 需要安装 python-pptx: pip install python-pptx"
+    except Exception as e:
+        return f"❌ 生成失败: {e}"
+
+def tool_generate_excel(params, safe_mode):
+    """生成 Excel 文件"""
+    if safe_mode:
+        return "❌ 只读模式下禁止生成文件"
+    path = params.get("path", "output.xlsx")
+    sheet_name = params.get("sheet_name", "Sheet1")
+    data = params.get("data", [])
+    if not path.endswith(".xlsx"):
+        path += ".xlsx"
+    cprint(f"\n  📈 生成 Excel: {path}", Color.YELLOW)
+    if not confirm_action("  确认生成？"):
+        return "❌ 用户取消"
+    try:
+        from openpyxl import Workbook
+        wb = Workbook()
+        ws = wb.active
+        ws.title = sheet_name[:31]
+        for row in data:
+            ws.append(row)
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        wb.save(str(p))
+        return f"✅ Excel 已生成: {p.resolve()} ({len(data)} 行)"
+    except ImportError:
+        return "❌ 需要安装 openpyxl: pip install openpyxl"
+    except Exception as e:
+        return f"❌ 生成失败: {e}"
+
+def tool_generate_word(params, safe_mode):
+    """生成 Word 文档"""
+    if safe_mode:
+        return "❌ 只读模式下禁止生成文件"
+    path = params.get("path", "output.docx")
+    title = params.get("title", "")
+    paragraphs = params.get("paragraphs", [])
+    if not path.endswith(".docx"):
+        path += ".docx"
+    cprint(f"\n  📝 生成 Word: {path}", Color.YELLOW)
+    if not confirm_action("  确认生成？"):
+        return "❌ 用户取消"
+    try:
+        from docx import Document
+        doc = Document()
+        if title:
+            doc.add_heading(title, level=0)
+        for para in paragraphs:
+            if isinstance(para, dict):
+                level = para.get("level", 1)
+                doc.add_heading(para.get("text", ""), level=level)
+            else:
+                doc.add_paragraph(str(para))
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        doc.save(str(p))
+        return f"✅ Word 已生成: {p.resolve()} ({len(paragraphs)} 段)"
+    except ImportError:
+        return "❌ 需要安装 python-docx: pip install python-docx"
+    except Exception as e:
+        return f"❌ 生成失败: {e}"
+
+def tool_generate_gif(params, safe_mode):
+    """生成 GIF 动画"""
+    if safe_mode:
+        return "❌ 只读模式下禁止生成文件"
+    path = params.get("path", "animation.gif")
+    frames_text = params.get("frames", ["Frame 1", "Frame 2", "Frame 3"])
+    duration = params.get("duration", 500)
+    colors = params.get("colors", ["#3498db", "#e74c3c", "#2ecc71", "#f39c12", "#9b59b6"])
+    if not path.endswith(".gif"):
+        path += ".gif"
+    cprint(f"\n  🎬 生成 GIF: {path} ({len(frames_text)} 帧)", Color.YELLOW)
+    if not confirm_action("  确认生成？"):
+        return "❌ 用户取消"
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+        frames = []
+        w, h = 480, 270
+        for i, text in enumerate(frames_text):
+            color = colors[i % len(colors)]
+            img = Image.new("RGB", (w, h), color)
+            draw = ImageDraw.Draw(img)
+            try:
+                font = ImageFont.truetype("arial.ttf", 36)
+            except Exception:
+                font = ImageFont.load_default()
+            bbox = draw.textbbox((0, 0), str(text), font=font)
+            tw = bbox[2] - bbox[0]
+            th = bbox[3] - bbox[1]
+            draw.text(((w - tw) / 2, (h - th) / 2), str(text), fill="white", font=font)
+            frames.append(img)
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        frames[0].save(str(p), save_all=True, append_images=frames[1:], duration=duration, loop=0)
+        return f"✅ GIF 已生成: {p.resolve()} ({len(frames_text)} 帧, {duration}ms/帧)"
+    except ImportError:
+        return "❌ 需要安装 Pillow: pip install Pillow"
+    except Exception as e:
+        return f"❌ 生成失败: {e}"
+
+def tool_organize_files(params, safe_mode):
+    """整理文件到子文件夹"""
+    if safe_mode:
+        return "❌ 只读模式下禁止移动文件"
+    path = params.get("path", ".")
+    mode = params.get("mode", "type")  # type / extension / date
+    cprint(f"\n  📂 整理目录: {path} (按{mode})", Color.YELLOW)
+    if not confirm_action("  确认整理？文件将被移动到子文件夹"):
+        return "❌ 用户取消"
+    try:
+        p = Path(path)
+        if not p.is_dir():
+            return f"❌ 不是目录: {path}"
+        type_map = {
+            "图片": [".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".svg"],
+            "文档": [".pdf", ".doc", ".docx", ".txt", ".md", ".rtf", ".odt"],
+            "表格": [".xls", ".xlsx", ".csv", ".ods"],
+            "演示": [".ppt", ".pptx", ".key"],
+            "视频": [".mp4", ".avi", ".mkv", ".mov", ".wmv", ".flv"],
+            "音频": [".mp3", ".wav", ".flac", ".aac", ".ogg", ".m4a"],
+            "压缩包": [".zip", ".rar", ".7z", ".tar", ".gz"],
+            "代码": [".py", ".js", ".html", ".css", ".java", ".cpp", ".c", ".go", ".rs"],
+            "程序": [".exe", ".msi", ".dmg", ".apk", ".deb"],
+        }
+        moved = 0
+        for f in p.iterdir():
+            if f.is_file() and not f.name.startswith("."):
+                ext = f.suffix.lower()
+                if mode == "extension":
+                    folder = ext[1:] if ext else "无后缀"
+                elif mode == "date":
+                    mtime = datetime.fromtimestamp(f.stat().st_mtime)
+                    folder = mtime.strftime("%Y-%m")
+                else:  # type
+                    folder = "其他"
+                    for tname, exts in type_map.items():
+                        if ext in exts:
+                            folder = tname; break
+                target_dir = p / folder
+                target_dir.mkdir(exist_ok=True)
+                target = target_dir / f.name
+                if target.exists():
+                    target = target_dir / f"{f.stem}_{moved}{f.suffix}"
+                f.rename(target)
+                moved += 1
+        return f"✅ 整理完成: 移动了 {moved} 个文件到 {p.resolve()}"
+    except Exception as e:
+        return f"❌ 整理失败: {e}"
+
+def tool_batch_create(params, safe_mode):
+    """批量创建文件"""
+    if safe_mode:
+        return "❌ 只读模式下禁止创建文件"
+    files = params.get("files", [])
+    if not files:
+        return "❌ 没有指定文件"
+    cprint(f"\n  📦 批量创建 {len(files)} 个文件:", Color.YELLOW)
+    for f in files[:10]:
+        cprint(f"    - {f.get('path', '?')}", Color.GRAY)
+    if len(files) > 10:
+        cprint(f"    ... 还有 {len(files)-10} 个", Color.GRAY)
+    if not confirm_action("  确认批量创建？"):
+        return "❌ 用户取消"
+    created = []
+    try:
+        for f in files:
+            fp = Path(f["path"])
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            fp.write_text(f.get("content", ""), encoding="utf-8")
+            created.append(str(fp.resolve()))
+        return f"✅ 批量创建完成 ({len(created)} 个文件):\n" + "\n".join(created)
+    except Exception as e:
+        return f"❌ 创建失败: {e} (已创建 {len(created)} 个)"
+
 TOOLS = {
     "run_command": tool_run_command,
     "read_file": tool_read_file,
     "write_file": tool_write_file,
     "list_dir": tool_list_dir,
     "search_files": tool_search_files,
+    "generate_ppt": tool_generate_ppt,
+    "generate_excel": tool_generate_excel,
+    "generate_word": tool_generate_word,
+    "generate_gif": tool_generate_gif,
+    "organize_files": tool_organize_files,
+    "batch_create": tool_batch_create,
 }
 
 def execute_tool(name, params, safe_mode):
@@ -517,7 +761,7 @@ def run_interactive(config, safe_mode):
                 params = tc.get("params", {})
                 cprint(f"\n  🔧 调用工具: {name}", Color.BLUE)
                 result = execute_tool(name, params, safe_mode)
-                cprint(f"  {result[:200]}", Color.GRAY)
+                cprint(f"  {result[:500]}", Color.GRAY)
                 messages.append({
                     "role": "user",
                     "content": f"工具执行结果:\n{result}\n\n请根据结果继续回答用户。如果任务已完成，请给出总结。",
@@ -541,7 +785,7 @@ def run_single_question(config, question, safe_mode):
             break
         for tc in tool_calls:
             result = execute_tool(tc.get("name", ""), tc.get("params", {}), safe_mode)
-            cprint(f"\n🔧 {tc.get('name')}: {result[:200]}", Color.GRAY)
+            cprint(f"\n🔧 {tc.get('name')}: {result[:500]}", Color.GRAY)
             messages.append({"role": "user", "content": f"工具结果:\n{result}\n请继续。"})
 
 # ==================== 主程序 ====================
