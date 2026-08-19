@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
 """
-termai - 终端 AI 助手
-======================
+termai - 终端 AI 助手（支持电脑操控）
+======================================
 
-在终端里和 AI 对话，支持免费/付费模型，可自定义 API key。
-零配置启动，首次运行引导选择模型和输入密钥。
+在终端里和 AI 对话，AI 可以执行命令、读写文件、操控电脑帮你完成任务。
+支持免费/付费模型，可自定义 API key。
 
 用法:
     python termai.py                  # 启动对话
+    python termai.py --safe           # 只读模式（禁止执行命令和写文件）
     python termai.py --config         # 重新配置
-    python termai.py --provider openai  # 指定提供商
-    python termai.py "你好"           # 单次提问
+    python termai.py "帮我创建一个项目"  # 单次提问
 """
 
 import os
 import sys
 import json
+import re
 import argparse
+import subprocess
 from pathlib import Path
+from datetime import datetime
 
 try:
     import requests
@@ -27,15 +30,13 @@ except ImportError:
     sys.exit(1)
 
 # ==================== 版本 ====================
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 
 # ==================== 配置路径 ====================
 CONFIG_DIR = Path.home() / ".termai"
 CONFIG_FILE = CONFIG_DIR / "config.json"
-HISTORY_FILE = CONFIG_DIR / "history.json"
 
 # ==================== 提供商 & 模型配置 ====================
-# 所有提供商均使用 OpenAI 兼容接口
 PROVIDERS = {
     "openai": {
         "name": "OpenAI",
@@ -43,7 +44,7 @@ PROVIDERS = {
         "key_hint": "在 platform.openai.com/api-keys 获取",
         "models": [
             {"id": "gpt-4o-mini", "name": "GPT-4o Mini", "tier": "free", "desc": "低价高速，日常对话首选"},
-            {"id": "gpt-4o", "name": "GPT-4o", "tier": "pro", "desc": "旗舰模型，多模态能力强"},
+            {"id": "gpt-4o", "name": "GPT-4o", "tier": "pro", "desc": "旗舰模型，工具调用能力强"},
             {"id": "gpt-3.5-turbo", "name": "GPT-3.5 Turbo", "tier": "free", "desc": "经典模型，便宜够用"},
         ],
     },
@@ -52,8 +53,8 @@ PROVIDERS = {
         "base_url": "https://api.deepseek.com/v1",
         "key_hint": "在 platform.deepseek.com 获取，新用户送免费额度",
         "models": [
-            {"id": "deepseek-chat", "name": "DeepSeek V3", "tier": "free", "desc": "通用对话，价格极低，新用户免费额度"},
-            {"id": "deepseek-reasoner", "name": "DeepSeek R1", "tier": "pro", "desc": "推理模型，擅长数学/代码/逻辑"},
+            {"id": "deepseek-chat", "name": "DeepSeek V3", "tier": "free", "desc": "通用对话，价格极低"},
+            {"id": "deepseek-reasoner", "name": "DeepSeek R1", "tier": "pro", "desc": "推理模型，擅长代码/逻辑"},
         ],
     },
     "zhipu": {
@@ -61,8 +62,8 @@ PROVIDERS = {
         "base_url": "https://open.bigmodel.cn/api/paas/v4",
         "key_hint": "在 open.bigmodel.cn 获取",
         "models": [
-            {"id": "glm-4-flash", "name": "GLM-4 Flash", "tier": "free", "desc": "完全免费！速度快，日常对话"},
-            {"id": "glm-4-air", "name": "GLM-4 Air", "tier": "free", "desc": "低价，平衡性能与价格"},
+            {"id": "glm-4-flash", "name": "GLM-4 Flash", "tier": "free", "desc": "完全免费！速度快"},
+            {"id": "glm-4-air", "name": "GLM-4 Air", "tier": "free", "desc": "低价，平衡性能"},
             {"id": "glm-4", "name": "GLM-4", "tier": "pro", "desc": "通用能力强"},
             {"id": "glm-4-plus", "name": "GLM-4 Plus", "tier": "pro", "desc": "高性能，复杂任务"},
         ],
@@ -84,7 +85,6 @@ PROVIDERS = {
         "models": [
             {"id": "moonshot-v1-8k", "name": "Kimi 8K", "tier": "free", "desc": "8K 上下文，低价"},
             {"id": "moonshot-v1-32k", "name": "Kimi 32K", "tier": "pro", "desc": "32K 长上下文"},
-            {"id": "moonshot-v1-128k", "name": "Kimi 128K", "tier": "pro", "desc": "128K 超长上下文"},
         ],
     },
     "custom": {
@@ -95,36 +95,41 @@ PROVIDERS = {
     },
 }
 
-TIER_LABELS = {
-    "free": "🟢 免费/低价",
-    "pro": "🔴 付费/高性能",
-}
+TIER_LABELS = {"free": "🟢 免费/低价", "pro": "🔴 付费/高性能"}
+
+# ==================== 危险命令黑名单 ====================
+DANGEROUS_PATTERNS = [
+    r"rm\s+-rf\s+/",
+    r"rm\s+-rf\s+~",
+    r"format\s+[a-z]:",
+    r"shutdown\s+/s",
+    r"shutdown\s+-s",
+    r"del\s+/f\s+/s\s+[a-z]:\\windows",
+    r"reg\s+delete",
+    r"dd\s+if=.*of=/dev/sd",
+    r"mkfs",
+    r":\(\)\{\s*:\|:&\s*\};:",  # fork bomb
+    r"chmod\s+-R\s+777\s+/",
+    r"curl\s+.*\|\s*(bash|sh|zsh)",
+    r"wget\s+.*\|\s*(bash|sh|zsh)",
+]
 
 # ==================== 终端颜色 ====================
 class Color:
-    RESET = "\033[0m"
-    BOLD = "\033[1m"
-    DIM = "\033[2m"
-    CYAN = "\033[36m"
-    GREEN = "\033[32m"
-    YELLOW = "\033[33m"
-    RED = "\033[31m"
-    MAGENTA = "\033[35m"
-    GRAY = "\033[90m"
+    RESET = "\033[0m"; BOLD = "\033[1m"; DIM = "\033[2m"
+    CYAN = "\033[36m"; GREEN = "\033[32m"; YELLOW = "\033[33m"
+    RED = "\033[31m"; MAGENTA = "\033[35m"; GRAY = "\033[90m"
+    BLUE = "\033[34m"
 
     @staticmethod
     def support():
-        """检测是否支持颜色"""
         if sys.platform == "win32":
-            os.system("")  # 启用 Windows 10 ANSI 支持
+            os.system("")
         return True
-
 Color.support()
-
 
 def cprint(text, color="", end="\n"):
     print(f"{color}{text}{Color.RESET}", end=end)
-
 
 # ==================== 配置管理 ====================
 def load_config():
@@ -135,25 +140,9 @@ def load_config():
             return {}
     return {}
 
-
 def save_config(config):
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     CONFIG_FILE.write_text(json.dumps(config, indent=2, ensure_ascii=False), encoding="utf-8")
-
-
-def load_history():
-    if HISTORY_FILE.exists():
-        try:
-            return json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
-        except Exception:
-            return []
-    return []
-
-
-def save_history(history):
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    HISTORY_FILE.write_text(json.dumps(history, ensure_ascii=False, indent=2), encoding="utf-8")
-
 
 # ==================== 配置向导 ====================
 def select_provider():
@@ -164,102 +153,260 @@ def select_provider():
         tag = f" ({free_count}个免费模型)" if free_count > 0 else ""
         cprint(f"  {i}. {p['name']}{tag}", Color.CYAN)
     print()
-
     while True:
-        choice = input("请选择提供商 [1-{}]: ".format(len(items))).strip()
+        choice = input(f"请选择提供商 [1-{len(items)}]: ").strip()
         if choice.isdigit() and 1 <= int(choice) <= len(items):
             return items[int(choice) - 1][0]
-        cprint("无效选择，请输入数字", Color.RED)
-
+        cprint("无效选择", Color.RED)
 
 def select_model(provider_key):
     provider = PROVIDERS[provider_key]
     models = provider["models"]
-
     if not models:
-        # 自定义提供商
-        model_id = input("模型名称 (如 gpt-4o-mini): ").strip()
-        return model_id
-
+        return input("模型名称: ").strip()
     cprint(f"\n{provider['name']} 可用模型:", Color.BOLD)
     for i, m in enumerate(models, 1):
         tier = TIER_LABELS.get(m["tier"], "")
         cprint(f"  {i}. {m['name']}  {tier}", Color.GREEN if m["tier"] == "free" else Color.YELLOW)
         cprint(f"     {m['desc']}", Color.GRAY)
     print()
-
     while True:
-        choice = input("请选择模型 [1-{}]: ".format(len(models))).strip()
+        choice = input(f"请选择模型 [1-{len(models)}]: ").strip()
         if choice.isdigit() and 1 <= int(choice) <= len(models):
             return models[int(choice) - 1]["id"]
         cprint("无效选择", Color.RED)
 
-
 def setup_wizard(provider_override=None):
-    cprint("\n" + "=" * 50, Color.DIM)
+    cprint("\n" + "=" * 55, Color.DIM)
     cprint("  TermAI 首次配置", Color.BOLD + Color.CYAN)
-    cprint("=" * 50, Color.DIM)
-
+    cprint("=" * 55, Color.DIM)
     provider_key = provider_override or select_provider()
     provider = PROVIDERS[provider_key]
-
-    # base_url
     if provider_key == "custom":
-        base_url = input(f"\nAPI 地址 (如 https://api.example.com/v1): ").strip()
+        base_url = input("\nAPI 地址 (如 https://api.example.com/v1): ").strip()
         if not base_url:
-            cprint("地址不能为空", Color.RED)
-            sys.exit(1)
+            cprint("地址不能为空", Color.RED); sys.exit(1)
     else:
         base_url = provider["base_url"]
-
-    # api_key
     cprint(f"\n获取 API Key: {provider['key_hint']}", Color.GRAY)
     api_key = input("API Key: ").strip()
     if not api_key:
-        cprint("API Key 不能为空", Color.RED)
-        sys.exit(1)
-
-    # model
+        cprint("API Key 不能为空", Color.RED); sys.exit(1)
     model = select_model(provider_key)
-
-    config = {
-        "provider": provider_key,
-        "base_url": base_url,
-        "api_key": api_key,
-        "model": model,
-    }
+    config = {"provider": provider_key, "base_url": base_url, "api_key": api_key, "model": model}
     save_config(config)
     cprint("\n✅ 配置已保存!", Color.GREEN)
     return config
 
+# ==================== 系统提示词 ====================
+SYSTEM_PROMPT = """你是 TermAI，一个可以操控用户电脑的 AI 助手。
+你运行在用户的终端中，可以通过工具调用执行命令、读写文件来帮用户完成任务。
+
+## 可用工具
+
+当你需要操作电脑时，使用以下格式调用工具（每次只调用一个工具）：
+
+<|tool|>
+{"name": "工具名", "params": {"参数名": "参数值"}}
+<|/tool|>
+
+### 工具列表
+
+1. **run_command** - 执行系统命令
+   参数: {"command": "要执行的命令", "timeout": 30}
+   示例: {"command": "dir", "timeout": 10}
+
+2. **read_file** - 读取文件内容
+   参数: {"path": "文件路径"}
+
+3. **write_file** - 写入文件（会覆盖）
+   参数: {"path": "文件路径", "content": "文件内容"}
+
+4. **list_dir** - 列出目录内容
+   参数: {"path": "目录路径"}
+
+5. **search_files** - 按文件名搜索
+   参数: {"pattern": "搜索关键词", "path": "搜索目录"}
+
+## 使用规则
+
+- 需要操作电脑时才调用工具，普通聊天直接回答
+- 调用工具后，我会把执行结果返回给你，你再根据结果继续
+- 执行命令前用户会确认，危险命令会被拦截
+- Windows 系统用 cmd 命令（dir, type, mkdir 等）
+- 完成任务后给用户简洁的总结
+
+当前系统: {os_name}
+当前时间: {current_time}
+工作目录: {cwd}
+"""
+
+# ==================== 工具执行 ====================
+def is_dangerous(command):
+    cmd_lower = command.lower()
+    for pattern in DANGEROUS_PATTERNS:
+        if re.search(pattern, cmd_lower):
+            return True
+    return False
+
+def confirm_action(prompt):
+    """请求用户确认"""
+    while True:
+        ans = input(f"{Color.YELLOW}{prompt} [y/N]: {Color.RESET}").strip().lower()
+        return ans in ("y", "yes")
+
+def tool_run_command(params, safe_mode):
+    if safe_mode:
+        return "❌ 只读模式下禁止执行命令"
+    command = params.get("command", "")
+    timeout = params.get("timeout", 30)
+    if not command:
+        return "❌ 缺少 command 参数"
+    if is_dangerous(command):
+        return f"❌ 危险命令被拦截: {command}"
+    cprint(f"\n  ⚙️  执行命令: {command}", Color.YELLOW)
+    if not confirm_action("  确认执行此命令？"):
+        return "❌ 用户取消执行"
+    try:
+        result = subprocess.run(
+            command, shell=True, capture_output=True, text=True,
+            timeout=timeout, encoding="utf-8", errors="replace",
+            cwd=os.getcwd(),
+        )
+        output = result.stdout
+        if result.stderr:
+            output += ("\n[stderr]\n" + result.stderr)
+        if not output.strip():
+            output = "(命令执行完成，无输出)"
+        return f"✅ 退出码: {result.returncode}\n{output[:3000]}"
+    except subprocess.TimeoutExpired:
+        return f"⏰ 命令超时 ({timeout}秒)"
+    except Exception as e:
+        return f"❌ 执行失败: {e}"
+
+def tool_read_file(params, safe_mode):
+    path = params.get("path", "")
+    if not path:
+        return "❌ 缺少 path 参数"
+    try:
+        p = Path(path)
+        if not p.exists():
+            return f"❌ 文件不存在: {path}"
+        if p.is_dir():
+            return f"❌ 这是一个目录: {path}"
+        if p.stat().st_size > 1024 * 1024:
+            return f"⚠️ 文件过大 ({p.stat().st_size} 字节)，请用其他方式查看"
+        content = p.read_text(encoding="utf-8", errors="replace")
+        return f"📄 文件: {path}\n---\n{content[:5000]}"
+    except Exception as e:
+        return f"❌ 读取失败: {e}"
+
+def tool_write_file(params, safe_mode):
+    if safe_mode:
+        return "❌ 只读模式下禁止写入文件"
+    path = params.get("path", "")
+    content = params.get("content", "")
+    if not path:
+        return "❌ 缺少 path 参数"
+    cprint(f"\n  📝 写入文件: {path} ({len(content)} 字符)", Color.YELLOW)
+    if not confirm_action("  确认写入？"):
+        return "❌ 用户取消写入"
+    try:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        return f"✅ 已写入: {path} ({len(content)} 字符)"
+    except Exception as e:
+        return f"❌ 写入失败: {e}"
+
+def tool_list_dir(params, safe_mode):
+    path = params.get("path", ".")
+    try:
+        p = Path(path)
+        if not p.exists():
+            return f"❌ 目录不存在: {path}"
+        if not p.is_dir():
+            return f"❌ 不是目录: {path}"
+        items = []
+        for entry in sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower())):
+            if entry.name.startswith("."):
+                continue
+            icon = "📁" if entry.is_dir() else "📄"
+            size = f" ({entry.stat().st_size}B)" if entry.is_file() else ""
+            items.append(f"{icon} {entry.name}{size}")
+        if not items:
+            return f"📂 目录为空: {path}"
+        return f"📂 目录: {path}\n" + "\n".join(items[:100])
+    except Exception as e:
+        return f"❌ 列出失败: {e}"
+
+def tool_search_files(params, safe_mode):
+    pattern = params.get("pattern", "")
+    path = params.get("path", ".")
+    if not pattern:
+        return "❌ 缺少 pattern 参数"
+    try:
+        results = []
+        p = Path(path)
+        for f in p.rglob(f"*{pattern}*"):
+            if f.is_file() and not any(part.startswith(".") for part in f.parts):
+                results.append(str(f))
+                if len(results) >= 50:
+                    break
+        if not results:
+            return f"🔍 未找到包含 '{pattern}' 的文件"
+        return f"🔍 找到 {len(results)} 个文件:\n" + "\n".join(results)
+    except Exception as e:
+        return f"❌ 搜索失败: {e}"
+
+TOOLS = {
+    "run_command": tool_run_command,
+    "read_file": tool_read_file,
+    "write_file": tool_write_file,
+    "list_dir": tool_list_dir,
+    "search_files": tool_search_files,
+}
+
+def execute_tool(name, params, safe_mode):
+    if name not in TOOLS:
+        return f"❌ 未知工具: {name}"
+    return TOOLS[name](params, safe_mode)
+
+def parse_tool_calls(text):
+    """从 AI 回复中解析工具调用"""
+    calls = []
+    pattern = r"<\|tool\|>\s*(.*?)\s*<\|/tool\|>"
+    matches = re.findall(pattern, text, re.DOTALL)
+    for match in matches:
+        try:
+            data = json.loads(match.strip())
+            calls.append(data)
+        except json.JSONDecodeError:
+            continue
+    return calls
+
+def strip_tool_calls(text):
+    """移除文本中的工具调用标记，只保留自然语言部分"""
+    text = re.sub(r"<\|tool\|>.*?<\|/tool\|>", "", text, flags=re.DOTALL)
+    return text.strip()
 
 # ==================== API 调用 ====================
 def chat_stream(config, messages):
-    """流式调用 AI API"""
     url = config["base_url"].rstrip("/") + "/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {config['api_key']}",
-        "Content-Type": "application/json",
-    }
-    data = {
-        "model": config["model"],
-        "messages": messages,
-        "stream": True,
-        "temperature": 0.7,
-    }
-
+    headers = {"Authorization": f"Bearer {config['api_key']}", "Content-Type": "application/json"}
+    data = {"model": config["model"], "messages": messages, "stream": True, "temperature": 0.7}
     try:
-        resp = requests.post(url, headers=headers, json=data, stream=True, timeout=60)
+        resp = requests.post(url, headers=headers, json=data, stream=True, timeout=120)
         resp.raise_for_status()
-    except requests.exceptions.HTTPError as e:
+    except requests.exceptions.HTTPError:
         try:
             err = resp.json()
-            msg = err.get("error", {}).get("message", str(e))
+            msg = err.get("error", {}).get("message", str(resp.status_code))
         except Exception:
-            msg = str(e)
+            msg = f"HTTP {resp.status_code}"
         raise RuntimeError(f"API 错误: {msg}")
     except requests.exceptions.ConnectionError:
-        raise RuntimeError("网络连接失败，请检查网络或 API 地址")
+        raise RuntimeError("网络连接失败")
     except requests.exceptions.Timeout:
         raise RuntimeError("请求超时")
 
@@ -272,17 +419,14 @@ def chat_stream(config, messages):
             break
         try:
             chunk = json.loads(data_str)
-            delta = chunk["choices"][0]["delta"]
-            content = delta.get("content", "")
+            content = chunk["choices"][0]["delta"].get("content", "")
             if content:
                 full_content += content
                 print(content, end="", flush=True)
         except Exception:
             continue
-
-    print()  # 换行
+    print()
     return full_content
-
 
 # ==================== 对话循环 ====================
 HELP_TEXT = """
@@ -292,144 +436,144 @@ HELP_TEXT = """
   /provider  切换提供商
   /clear     清空对话上下文
   /config    重新配置
-  /history   查看历史记录
+  /safe      切换只读模式
   /exit      退出
 """
 
-
-def run_interactive(config):
+def run_interactive(config, safe_mode):
     provider = PROVIDERS.get(config["provider"], {})
     model_name = config["model"]
     for m in provider.get("models", []):
         if m["id"] == config["model"]:
-            model_name = m["name"]
-            break
+            model_name = m["name"]; break
 
-    cprint("\n" + "=" * 50, Color.DIM)
-    cprint(f"  TermAI v{VERSION}", Color.BOLD + Color.CYAN)
-    cprint(f"  提供商: {provider.get('name', config['provider'])}", Color.GREEN)
-    cprint(f"  模型: {model_name}", Color.GREEN)
-    cprint("=" * 50, Color.DIM)
-    cprint("输入 /help 查看命令，/exit 退出\n", Color.GRAY)
+    cprint("\n" + "=" * 55, Color.DIM)
+    cprint(f"  TermAI v{VERSION} - 电脑助手模式", Color.BOLD + Color.CYAN)
+    cprint(f"  提供商: {provider.get('name', config['provider'])} | 模型: {model_name}", Color.GREEN)
+    cprint(f"  模式: {'🔒 只读' if safe_mode else '🔓 完整操控'}", Color.YELLOW if safe_mode else Color.GREEN)
+    cprint("=" * 55, Color.DIM)
+    cprint("AI 可以执行命令、读写文件帮你完成任务。输入 /help 查看命令，/exit 退出\n", Color.GRAY)
 
-    messages = []
-    history = load_history()
+    system_msg = SYSTEM_PROMPT.format(
+        os_name=sys.platform,
+        current_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        cwd=os.getcwd(),
+    )
+    messages = [{"role": "system", "content": system_msg}]
 
     while True:
         try:
             user_input = input(f"{Color.CYAN}你:{Color.RESET} ").strip()
         except (KeyboardInterrupt, EOFError):
-            cprint("\n再见！", Color.YELLOW)
-            break
+            cprint("\n再见！", Color.YELLOW); break
 
         if not user_input:
             continue
 
-        # 命令处理
         if user_input.startswith("/"):
-            if user_input == "/exit" or user_input == "/quit":
-                cprint("再见！", Color.YELLOW)
-                break
+            if user_input in ("/exit", "/quit"):
+                cprint("再见！", Color.YELLOW); break
             elif user_input == "/help":
-                cprint(HELP_TEXT, Color.GRAY)
-                continue
+                cprint(HELP_TEXT, Color.GRAY); continue
             elif user_input == "/clear":
-                messages = []
-                cprint("✅ 上下文已清空", Color.GREEN)
-                continue
+                messages = [{"role": "system", "content": system_msg}]
+                cprint("✅ 上下文已清空", Color.GREEN); continue
             elif user_input == "/model":
-                new_model = select_model(config["provider"])
-                config["model"] = new_model
+                config["model"] = select_model(config["provider"])
                 save_config(config)
-                cprint(f"✅ 已切换到模型: {new_model}", Color.GREEN)
-                continue
+                cprint(f"✅ 已切换模型: {config['model']}", Color.GREEN); continue
             elif user_input == "/provider":
-                config = setup_wizard()
-                messages = []
-                cprint("✅ 提供商已切换", Color.GREEN)
-                continue
+                config = setup_wizard(); messages = [{"role": "system", "content": system_msg}]; continue
             elif user_input == "/config":
-                config = setup_wizard()
-                messages = []
-                continue
-            elif user_input == "/history":
-                if history:
-                    cprint(f"\n历史对话 ({len(history)} 条):", Color.BOLD)
-                    for i, h in enumerate(history[-10:], 1):
-                        cprint(f"  {i}. {h[:50]}...", Color.GRAY)
-                else:
-                    cprint("暂无历史记录", Color.GRAY)
-                continue
+                config = setup_wizard(); messages = [{"role": "system", "content": system_msg}]; continue
+            elif user_input == "/safe":
+                safe_mode = not safe_mode
+                cprint(f"✅ 只读模式: {'开启' if safe_mode else '关闭'}", Color.GREEN); continue
             else:
-                cprint(f"未知命令: {user_input}，输入 /help 查看", Color.RED)
-                continue
+                cprint(f"未知命令，输入 /help 查看", Color.RED); continue
 
-        # 正常对话
         messages.append({"role": "user", "content": user_input})
-        history.append(user_input)
-        if len(history) > 100:
-            history = history[-100:]
-        save_history(history)
 
-        cprint(f"\n{Color.MAGENTA}AI:{Color.RESET} ", end="")
-        try:
-            reply = chat_stream(config, messages)
+        # AI 回复循环（可能包含多次工具调用）
+        max_rounds = 10
+        for round_num in range(max_rounds):
+            cprint(f"\n{Color.MAGENTA}AI:{Color.RESET} ", end="")
+            try:
+                reply = chat_stream(config, messages)
+            except Exception as e:
+                cprint(f"\n❌ {e}", Color.RED)
+                messages.pop()
+                break
+
             messages.append({"role": "assistant", "content": reply})
-        except Exception as e:
-            cprint(f"\n❌ {e}", Color.RED)
-            messages.pop()  # 移除失败的用户消息
+
+            # 检测工具调用
+            tool_calls = parse_tool_calls(reply)
+            if not tool_calls:
+                break  # 没有工具调用，结束本轮
+
+            # 执行工具
+            for tc in tool_calls:
+                name = tc.get("name", "")
+                params = tc.get("params", {})
+                cprint(f"\n  🔧 调用工具: {name}", Color.BLUE)
+                result = execute_tool(name, params, safe_mode)
+                cprint(f"  {result[:200]}", Color.GRAY)
+                messages.append({
+                    "role": "user",
+                    "content": f"工具执行结果:\n{result}\n\n请根据结果继续回答用户。如果任务已完成，请给出总结。",
+                })
         print()
 
-
-def run_single_question(config, question):
-    """单次提问模式"""
-    messages = [{"role": "user", "content": question}]
-    try:
-        chat_stream(config, messages)
-    except Exception as e:
-        cprint(f"❌ {e}", Color.RED)
-        sys.exit(1)
-
+def run_single_question(config, question, safe_mode):
+    system_msg = SYSTEM_PROMPT.format(
+        os_name=sys.platform,
+        current_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        cwd=os.getcwd(),
+    )
+    messages = [{"role": "system", "content": system_msg}, {"role": "user", "content": question}]
+    for _ in range(5):
+        try:
+            reply = chat_stream(config, messages)
+        except Exception as e:
+            cprint(f"❌ {e}", Color.RED); sys.exit(1)
+        messages.append({"role": "assistant", "content": reply})
+        tool_calls = parse_tool_calls(reply)
+        if not tool_calls:
+            break
+        for tc in tool_calls:
+            result = execute_tool(tc.get("name", ""), tc.get("params", {}), safe_mode)
+            cprint(f"\n🔧 {tc.get('name')}: {result[:200]}", Color.GRAY)
+            messages.append({"role": "user", "content": f"工具结果:\n{result}\n请继续。"})
 
 # ==================== 主程序 ====================
 def main():
     parser = argparse.ArgumentParser(
-        prog="termai",
-        description=f"TermAI v{VERSION} - 终端 AI 助手",
+        prog="termai", description=f"TermAI v{VERSION} - 可操控电脑的终端 AI 助手",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例:
-  termai                        # 启动对话
-  termai "解释一下量子计算"       # 单次提问
+  termai                        # 启动对话（电脑助手模式）
+  termai --safe                 # 只读模式（禁止执行命令和写文件）
+  termai "创建一个 hello.py 文件" # 单次任务
   termai --config               # 重新配置
-  termai --provider deepseek    # 指定提供商启动
         """,
     )
-    parser.add_argument("question", nargs="*", help="单次提问的问题")
-    parser.add_argument("--config", action="store_true", help="重新运行配置向导")
-    parser.add_argument("--provider", type=str, help="指定提供商 (openai/deepseek/zhipu/qwen/moonshot/custom)")
+    parser.add_argument("question", nargs="*", help="单次提问/任务")
+    parser.add_argument("--config", action="store_true", help="重新配置")
+    parser.add_argument("--safe", action="store_true", help="只读模式")
+    parser.add_argument("--provider", type=str, help="指定提供商")
     parser.add_argument("-v", "--version", action="version", version=f"termai {VERSION}")
-
     args = parser.parse_args()
 
     config = load_config()
-
-    # 需要配置的情况
     if args.config or not config or args.provider:
-        if args.provider and args.provider in PROVIDERS:
-            config = setup_wizard(provider_override=args.provider)
-        else:
-            config = setup_wizard()
+        config = setup_wizard(provider_override=args.provider if args.provider in PROVIDERS else None)
 
-    # 单次提问
     if args.question:
-        question = " ".join(args.question)
-        run_single_question(config, question)
-        return
-
-    # 交互模式
-    run_interactive(config)
-
+        run_single_question(config, " ".join(args.question), args.safe)
+    else:
+        run_interactive(config, args.safe)
 
 if __name__ == "__main__":
     main()
