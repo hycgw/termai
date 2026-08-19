@@ -454,11 +454,10 @@ def run_interactive(config, safe_mode):
     cprint("=" * 55, Color.DIM)
     cprint("AI 可以执行命令、读写文件帮你完成任务。输入 /help 查看命令，/exit 退出\n", Color.GRAY)
 
-    system_msg = SYSTEM_PROMPT.format(
-        os_name=sys.platform,
-        current_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        cwd=os.getcwd(),
-    )
+    system_msg = SYSTEM_PROMPT
+    system_msg = system_msg.replace("{os_name}", sys.platform)
+    system_msg = system_msg.replace("{current_time}", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    system_msg = system_msg.replace("{cwd}", os.getcwd())
     messages = [{"role": "system", "content": system_msg}]
 
     while True:
@@ -526,11 +525,10 @@ def run_interactive(config, safe_mode):
         print()
 
 def run_single_question(config, question, safe_mode):
-    system_msg = SYSTEM_PROMPT.format(
-        os_name=sys.platform,
-        current_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        cwd=os.getcwd(),
-    )
+    system_msg = SYSTEM_PROMPT
+    system_msg = system_msg.replace("{os_name}", sys.platform)
+    system_msg = system_msg.replace("{current_time}", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    system_msg = system_msg.replace("{cwd}", os.getcwd())
     messages = [{"role": "system", "content": system_msg}, {"role": "user", "content": question}]
     for _ in range(5):
         try:
